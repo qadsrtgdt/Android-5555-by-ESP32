@@ -1,0 +1,72 @@
+===== capture start 2026-12-26 20:14:34 on COM3 115200 =====
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0x1 (POWERON),boot:0x28 (SPI_FAST_FLASH_BOOT)
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fce2810,len:0x178c
+load:0x403c8700,len:0x4
+load:0x403c8704,len:0xcb8
+load:0x403cb700,len:0x2db0
+entry 0x403c8914
+[0;32mI (27) boot: ESP-IDF v5.3.1-dirty 2nd stage bootloader[0m
+[0;32mI (27) boot: compile time Dec 26 2026 13:05:21[0m
+[0;32mI (27) boot: Multicore bootloader[0m
+[0;32mI (30) boot: chip revision: v0.2[0m
+[0;32mI (34) boot.esp32s3: Boot SPI Speed : 80MHz[0m
+[0;32mI (39) boot.esp32s3: SPI Mode       : DIO[0m
+[0;32mI (44) boot.esp32s3: SPI Flash Size : 16MB[0m
+[0;32mI (49) boot: Enabling RNG early entropy source...[0m
+[0;32mI (54) boot: Partition Table:[0m
+[0;32mI (58) boot: ## Label            Usage          Type ST Offset   Length[0m
+[0;32mI (65) boot:  0 nvs              WiFi data        01 02 00009000 00006000[0m
+[0;32mI (72) boot:  1 phy_init         RF data          01 01 0000f000 00001000[0m
+[0;32mI (80) boot:  2 factory          factory app      00 00 00010000 00100000[0m
+[0;32mI (87) boot: End of partition table[0m
+[0;32mI (91) esp_image: segment 0: paddr=00010020 vaddr=3c030020 size=0e2c8h ( 58056) map[0m
+[0;32mI (110) esp_image: segment 1: paddr=0001e2f0 vaddr=3fc92800 size=01d28h (  7464) load[0m
+[0;32mI (112) esp_image: segment 2: paddr=00020020 vaddr=42000020 size=24aach (150188) map[0m
+[0;32mI (144) esp_image: segment 3: paddr=00044ad4 vaddr=3fc94528 size=00d6ch (  3436) load[0m
+[0;32mI (145) esp_image: segment 4: paddr=00045848 vaddr=40374000 size=0e7ech ( 59372) load[0m
+[0;32mI (168) boot: Loaded app from partition at offset 0x10000[0m
+[0;32mI (169) boot: Disabling RNG early entropy source...[0m
+[0;32mI (181) cpu_start: Multicore app[0m
+[0;32mI (190) cpu_start: Pro cpu start user code[0m
+[0;32mI (190) cpu_start: cpu freq: 160000000 Hz[0m
+[0;32mI (190) app_init: Application information:[0m
+[0;32mI (193) app_init: Project name:     esp32_usb_adb[0m
+[0;32mI (198) app_init: App version:      1[0m
+[0;32mI (202) app_init: Compile time:     Dec 26 2026 13:04:48[0m
+[0;32mI (208) app_init: ELF file SHA256:  e8e0a70bb...[0m
+[0;32mI (214) app_init: ESP-IDF:          v5.3.1-dirty[0m
+[0;32mI (219) efuse_init: Min chip rev:     v0.0[0m
+[0;32mI (224) efuse_init: Max chip rev:     v0.99 [0m
+[0;32mI (229) efuse_init: Chip rev:         v0.2[0m
+[0;32mI (233) heap_init: Initializing. RAM available for dynamic allocation:[0m
+[0;32mI (241) heap_init: At 3FC99BB0 len 0004FB60 (318 KiB): RAM[0m
+[0;32mI (247) heap_init: At 3FCE9710 len 00005724 (21 KiB): RAM[0m
+[0;32mI (253) heap_init: At 3FCF0000 len 00008000 (32 KiB): DRAM[0m
+[0;32mI (259) heap_init: At 600FE100 len 00001EE8 (7 KiB): RTCRAM[0m
+[0;32mI (266) spi_flash: detected chip: generic[0m
+[0;32mI (270) spi_flash: flash io: dio[0m
+[0;32mI (274) sleep: Configure to isolate all GPIO pins in sleep state[0m
+[0;32mI (281) sleep: Enable automatic switching of GPIO sleep configuration[0m
+[0;32mI (288) main_task: Started on CPU0[0m
+[0;32mI (316) main_task: Calling app_main()[0m
+[0;32mI (317) adbhost: ESP32-S3 ADB Host 启动, 目标: adb tcpip 5555[0m
+[0;32mI (317) gpio: GPIO[4]| InputEn: 0| OutputEn: 1| OpenDrain: 0| Pullup: 0| Pulldown: 1| Intr:0 [0m
+[0;32mI (656) adbhost: 打开 VBUS (GPIO4) 给手机供电[0m
+[0;32mI (656) main_task: Returned from app_main()[0m
+[0;32mI (11819) adbhost: 检测到 USB 设备, addr=1[0m
+[0;32mI (11819) adbhost: 设备 VID=0x12d1 PID=0x107e[0m
+[0;32mI (11820) adbhost: ADB 接口 2, ep_in=0x84, ep_out=0x03[0m
+[0;33mW (11825) adbhost: TX cmd=0x4e584e43 负载=0 (头/负载分两包)[0m
+[0;33mW (11833) adbhost: TX cmd=0x48545541 负载=701 (头/负载分两包)[0m
+[0;33mW (11839) adbhost: 第 1 次 token: 已递公钥，请点亮并解锁手机点“允许”[0m
+[0;33mW (11848) adbhost: 若这把钥匙已被记住，手机会直接回 CNXN，不弹窗[0m
+[0;33mW (17066) adbhost: EP 0x84 传输失败: status=1 (ERROR), actual=0[0m
+[0;31mE (17067) USBH: Device 1 gone[0m
+[0;31mE (17067) adbhost: 读消息失败: ESP_FAIL[0m
+[0;33mW (17067) adbhost: 设备已拔出（第 1 次）[0m
+[0;31mE (17071) adbhost: 握手失败 (rc=-2)[0m
+[0;32mI (17081) adbhost: 本次会话从认领接口到结束存活了 5262 ms[0m
