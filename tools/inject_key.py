@@ -7,15 +7,16 @@
     手机里 /data/misc/adb/adb_keys 已经记住了你电脑的 RSA 公钥，
     固件只要递上同一把公钥（A_AUTH arg0=3），adbd 直接认，屏幕上根本不弹授权框。
 
-生成两个符号：
-    ADB_KEY_PEM   —— PKCS#8 私钥（诊断分支做 RSA 签名时会用到）
+生成符号：
     ADB_PUBKEY    —— adb 自己的 RSAPublicKey 格式的 base64（524 字节结构），
                      注意：不是 OpenSSH 的 "ssh-rsa AAAA..." 那种，A_AUTH(3) 只认这个
+    ADB_KEY_PEM   —— PKCS#8 私钥，**默认不生成**，只有加 --with-pem 才内嵌
+                     （手搓 ADB 的认证只需要公钥；私钥进镜像等于板子在手就是钥匙在手）
 
 用法：
-    py tools\\inject_key.py                 # 自动找 %USERPROFILE%\\.android\\adbkey
-    py tools\\inject_key.py D:\\path\\adbkey  # 指定私钥
-    py tools\\inject_key.py adbkey --no-pem  # 只要公钥（不给固件塞私钥）
+    py tools\\inject_key.py                  # 自动找 %USERPROFILE%\\.android\\adbkey，只出公钥
+    py tools\\inject_key.py D:\\path\\adbkey   # 指定私钥
+    py tools\\inject_key.py --with-pem        # 连私钥一起内嵌（仅签名调试分支需要）
 """
 import base64
 import os
@@ -114,12 +115,17 @@ def main():
     n, e, _d = pem_to_rsa(pem)
     pub_b64 = read_pub_file(src) or adb_pubkey_b64(n, e)
 
+    # R6：默认只把公钥塞进固件。手搓 ADB 的认证路径只需要递公钥（A_AUTH arg0=3），
+    # 私钥只在诊断分支做 RSA 签名时才用得到；把私钥编进镜像等于"板子在手 = 钥匙在手"，
+    # 所以默认不内嵌，需要签名调试时显式加 --with-pem。
+    want_pem = "--with-pem" in sys.argv
+
     parts = [
         "/* 由 tools/inject_key.py 自动生成，请勿提交（.gitignore 已忽略本文件）。\n"
-        "   私钥来自本机 ~/.android/adbkey，手机已信任这把钥匙。 */\n",
+        "   公钥来自本机 ~/.android/adbkey.pub，手机已信任这把钥匙。 */\n",
         "#pragma once\n\n",
     ]
-    if "--no-pem" not in sys.argv:
+    if want_pem:
         body = pem.replace("\r\n", "\n").replace("\n", "\\n")
         parts.append('static const char ADB_KEY_PEM[] =\n    "%s";\n\n' % body)
     parts.append("/* adb RSAPublicKey 结构（524B）的 base64，供 A_AUTH arg0=3 递公钥 */\n")
@@ -127,7 +133,8 @@ def main():
 
     OUT.write_text("".join(parts), encoding="utf-8")
     print("[+] 已写入 %s" % OUT)
-    print("    私钥: %s" % ("已内嵌 %d 字节" % len(pem) if "--no-pem" not in sys.argv else "未内嵌(--no-pem)"))
+    print("    私钥: %s" % ("已内嵌 %d 字节（--with-pem，仅调试用）" % len(pem) if want_pem
+                        else "未内嵌（默认：镜像里只有公钥）"))
     print("    公钥: %d 字符 base64（%s）" % (len(pub_b64), "取自 adbkey.pub" if read_pub_file(src) else "由 PEM 推导"))
     return 0
 

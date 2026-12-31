@@ -30,6 +30,12 @@
 
 #include "adbkey.h"
 
+/* R6：默认真实镜像里只有公钥，私钥不内嵌（板子在手 ≠ 钥匙在手）。
+   诊断分支要用 RSA 签名时，先 py tools/inject_key.py --with-pem 再编。 */
+#ifndef ADB_KEY_PEM
+#define ADB_KEY_PEM ""
+#endif
+
 static const char *TAG = "adbhost";
 
 #define ADB_TCP_PORT        5555
@@ -290,7 +296,7 @@ static void sha1_final(sha1_ctx *c, uint8_t out[20])
     }
 }
 
-static void sha1_calc(const uint8_t *p, size_t n, uint8_t out[20])
+static void __attribute__((unused)) sha1_calc(const uint8_t *p, size_t n, uint8_t out[20])
 {
     sha1_ctx c;
     sha1_init(&c);
@@ -320,7 +326,7 @@ static int rsa_build_em(const uint8_t hash[20], uint8_t *em, size_t k)
  * 用内嵌私钥对 20 字节 SHA-1 摘要做 PKCS#1 v1.5 签名，k = 模长(256)
  * 返回 0 成功；<0 失败（-1 PEM 解析失败，-2 密钥长度不对，-3 大数运算失败）
  */
-static int rsa_sign_sha1(const char *pem, const uint8_t hash[20], uint8_t *sig, size_t k)
+static int __attribute__((unused)) rsa_sign_sha1(const char *pem, const uint8_t hash[20], uint8_t *sig, size_t k)
 {
     static uint8_t der[RSA_DER_MAX];
     size_t derlen = 0;
@@ -373,7 +379,11 @@ static SemaphoreHandle_t s_new_dev_sem = NULL;  /* 新设备枚举 */
 static volatile int s_io_status = 0;
 static volatile int s_io_actual = 0;
 static volatile uint8_t s_new_dev_addr = 0;
-static volatile bool s_dev_gone = false;
+
+/* 跨核共享标志：客户端回调（写）与任务（读）之间没有锁，统一走原子访问（R3） */
+static volatile unsigned char s_dev_gone_f = 0;
+#define DEV_GONE()          __atomic_load_n(&s_dev_gone_f, __ATOMIC_ACQUIRE)
+#define SET_DEV_GONE(v)     __atomic_store_n(&s_dev_gone_f, (unsigned char)(v), __ATOMIC_RELEASE)
 
 static usb_transfer_t *s_xfer_in = NULL;
 static usb_transfer_t *s_xfer_out = NULL;
@@ -387,6 +397,13 @@ static size_t s_rx_len = 0;
 /* 发送缓冲：24 字节头 + 最大负载 */
 static uint8_t s_tx[24 + ADB_MAXDATA];
 static uint8_t s_payload[ADB_MAXDATA];
+
+/* 超时被顶下来的传输对象：回调回来之前不能 free，但也不能每次都新分配（R2）。
+   只保留一个待回收槽，等它的回调到齐后再释放，把泄漏从"每次超时 4KB"压成常数 1 个。 */
+static usb_transfer_t *s_xfer_stale = NULL;
+static volatile unsigned char s_stale_done_f = 0;
+#define STALE_DONE()        __atomic_load_n(&s_stale_done_f, __ATOMIC_ACQUIRE)
+#define SET_STALE_DONE(v)   __atomic_store_n(&s_stale_done_f, (unsigned char)(v), __ATOMIC_RELEASE)
 
 /* ADB 命令字 */
 #define A_SYNC 0x434e5953u
@@ -428,6 +445,10 @@ static uint32_t adb_crc32(const uint8_t *p, size_t n)
 
 static void usb_io_cb(usb_transfer_t *t)
 {
+    if (t == s_xfer_stale) {
+        SET_STALE_DONE(1);            /* 迟到的旧传输：标记可回收，由 xfer_reap_stale 释放 */
+        return;
+    }
     if (t != s_xfer_in && t != s_xfer_out) return;   /* 已作废的传输，忽略 */
     s_io_status = (int)t->status;
     s_io_actual = t->actual_num_bytes;
@@ -449,16 +470,45 @@ static const char *xfer_status_str(int st)
 
 static usb_device_handle_t s_dev_handle = NULL;
 static int s_io_timeout_ms = USB_IO_TIMEOUT_MS;
-static volatile bool s_done = false;          /* 已成功 tcpip，之后不再打扰手机 */
+
+/* tcpip 成功标志。R1：不再永久闩死——手机重启会让 tcpip 失效，
+   所以记录成功时刻，超过 DONE_REARM_MS 后再见到设备就允许重跑一次。 */
+static volatile unsigned char s_done_f = 0;
+#define DONE()              __atomic_load_n(&s_done_f, __ATOMIC_ACQUIRE)
+#define SET_DONE(v)         __atomic_store_n(&s_done_f, (unsigned char)(v), __ATOMIC_RELEASE)
+#define DONE_REARM_MS       30000        /* 手机重启 >30s 才可能重新枚举，短于这个时间的重连属于 adbd 重启 */
+static int64_t s_done_ms = 0;
+
 static int64_t s_pubkey_sent_ms = 0;          /* 上一次递公钥的时刻，用于节流 */
+
+static void xfer_reap_stale(void)
+{
+    if (s_xfer_stale && STALE_DONE()) {
+        if (usb_host_transfer_free(s_xfer_stale) == ESP_OK) {
+            s_xfer_stale = NULL;
+        }
+    }
+}
 
 static void xfer_recover(int in)
 {
+    usb_transfer_t *old = in ? s_xfer_in : s_xfer_out;
     usb_transfer_t *nt = NULL;
-    if (usb_host_transfer_alloc(ADB_MAXDATA + 64, 0, &nt) == ESP_OK) {
-        nt->device_handle = s_dev_handle;
-        if (in) s_xfer_in = nt; else s_xfer_out = nt;   /* 旧对象泄漏，交给回调守卫忽略 */
+
+    xfer_reap_stale();                     /* 上一轮的旧对象先回收 */
+    if (usb_host_transfer_alloc(ADB_MAXDATA + 64, 0, &nt) != ESP_OK) {
+        ESP_LOGE(TAG, "重建传输对象失败");
+        return;
     }
+    nt->device_handle = s_dev_handle;
+
+    if (s_xfer_stale == NULL) {
+        SET_STALE_DONE(0);
+        s_xfer_stale = old;                /* 旧对象挂进回收槽，回调到齐后释放 */
+    } else {
+        ESP_LOGW(TAG, "回收槽被占，本次超时仍会漏掉一个传输对象");
+    }
+    if (in) s_xfer_in = nt; else s_xfer_out = nt;
 }
 
 /* 一次 bulk 传输（同步等待） */
@@ -541,12 +591,32 @@ static esp_err_t adb_read_msg(uint32_t *cmd, uint32_t *a0, uint32_t *a1,
         rx_consume(s_rx_len);
         return ESP_ERR_INVALID_CRC;
     }
+    rx_consume(24);                        /* 头先吃掉，负载再按 len 走 */
+
     if (len > cap) {
-        ESP_LOGE(TAG, "负载过大 %u > %u", (unsigned)len, (unsigned)cap);
-        rx_consume(s_rx_len);
-        return ESP_ERR_INVALID_SIZE;
+        /* 我们对外协商的是 maxdata=262144，但本地只有 ADB_MAXDATA（R4）。
+           截断保留前 cap 字节，剩下的从 USB 上读掉丢弃，保证后续流不串位。 */
+        ESP_LOGW(TAG, "负载 %u > 缓冲 %u：截断保留前 %u 字节，丢弃余下 %u 字节",
+                 (unsigned)len, (unsigned)cap, (unsigned)cap, (unsigned)(len - cap));
+        size_t keep = cap;
+        if (keep) {
+            if (rx_fill(keep) != ESP_OK) return ESP_FAIL;
+            memcpy(pl, s_rx, keep);
+            rx_consume(keep);
+        }
+        size_t drop = len - keep;
+        while (drop) {
+            size_t chunk = drop < sizeof(s_payload) ? drop : sizeof(s_payload);
+            if (rx_fill(chunk) != ESP_OK) return ESP_FAIL;
+            rx_consume(chunk);
+            drop -= chunk;
+        }
+        *cmd = command;
+        *a0 = arg0;
+        *a1 = arg1;
+        if (pllen) *pllen = keep;
+        return ESP_OK;
     }
-    rx_consume(24);
 
     if (len) {
         if (rx_fill(len) != ESP_OK) return ESP_FAIL;
@@ -621,7 +691,7 @@ static esp_err_t adb_send(uint32_t cmd, uint32_t a0, uint32_t a1,
 
 /* ---------------- ADB 协议流程 ---------------- */
 
-static void hex_dump_log(const char *tag, const uint8_t *b, int n)
+static void __attribute__((unused)) hex_dump_log(const char *tag, const uint8_t *b, int n)
 {
     char line[200];
     for (int off = 0; off < n; off += 32) {
@@ -865,6 +935,12 @@ static void session_cleanup(usb_device_handle_t dev, int itf)
     }
     if (s_xfer_in) { usb_host_transfer_free(s_xfer_in); s_xfer_in = NULL; }
     if (s_xfer_out) { usb_host_transfer_free(s_xfer_out); s_xfer_out = NULL; }
+    /* 会话结束（设备已关）时迟到的回调都已回来，待回收槽可以安全释放（R2） */
+    if (s_xfer_stale) {
+        SET_STALE_DONE(1);
+        xfer_reap_stale();
+        if (s_xfer_stale) { ESP_LOGW(TAG, "会话结束时仍有传输对象未回收"); s_xfer_stale = NULL; }
+    }
     s_rx_len = 0;
 }
 
@@ -948,7 +1024,7 @@ static void adb_run_once(uint8_t dev_addr)
         esp_err_t e;
         int v = idx++ % 6;
 
-        s_dev_gone = false;
+        SET_DEV_GONE(0);
         switch (v) {
         case 0:
             name = "CNXN v1.0.1 maxdata=4096 无banner";
@@ -978,8 +1054,8 @@ static void adb_run_once(uint8_t dev_addr)
         ESP_LOGW(TAG, "[7] 变体%d %s -> %s", v, name, esp_err_to_name(e));
         vTaskDelay(pdMS_TO_TICKS(400));
         ESP_LOGW(TAG, "[7] 变体%d 结果: %s", v,
-                 s_dev_gone ? "掉了 => 这种 CNXN 被拒" : "设备仍在 => 这种 CNXN 被接受");
-        if (!s_dev_gone) {
+                 DEV_GONE() ? "掉了 => 这种 CNXN 被拒" : "设备仍在 => 这种 CNXN 被接受");
+        if (!DEV_GONE()) {
             uint32_t cmd = 0, a0 = 0, a1 = 0;
             size_t len = 0;
             esp_err_t r = adb_read_msg(&cmd, &a0, &a1, s_payload, sizeof(s_payload), &len);
@@ -1000,7 +1076,7 @@ static void adb_run_once(uint8_t dev_addr)
         ESP_LOGW(TAG, "[8] 发 CNXN v1.0.1/262144/无banner -> %s", esp_err_to_name(e));
 
         if (e == ESP_OK) {
-            for (int k = 0; k < 6 && !s_dev_gone; k++) {
+            for (int k = 0; k < 6 && !DEV_GONE(); k++) {
                 int got = 0;
                 s_rx_len = 0;
                 esp_err_t r = usb_bulk(s_ep_in, s_xfer_in, NULL, 256, &got);
@@ -1050,7 +1126,7 @@ static void adb_run_once(uint8_t dev_addr)
             int rc = adb_tcpip(5555);
             ESP_LOGW(TAG, "[8] tcpip 结果 rc=%d", rc);
         } else {
-            ESP_LOGE(TAG, "[8] 没拿到握手回包, 掉线标志=%d", (int)s_dev_gone);
+            ESP_LOGE(TAG, "[8] 没拿到握手回包, 掉线标志=%d", (int)DEV_GONE());
         }
     }
     session_cleanup(dev, info.itf);
@@ -1061,7 +1137,7 @@ static void adb_run_once(uint8_t dev_addr)
 #if DIAG_IDLE_ONLY == 9
     /* 9: 原始收发 + 全量 hex，把 TOKEN/SHA1/SIG/RSP 都打出来，离机用 Python 比对签名 */
     {
-        for (int attempt = 0; attempt < 6 && !s_dev_gone; attempt++) {
+        for (int attempt = 0; attempt < 6 && !DEV_GONE(); attempt++) {
             ESP_LOGW(TAG, "[9] ===== 第 %d 次尝试 =====", attempt + 1);
             s_rx_len = 0;
 
@@ -1168,7 +1244,7 @@ static void adb_run_once(uint8_t dev_addr)
                 r = adb_read_msg(&cmd, &a0, &a1, s_payload, sizeof(s_payload), &len);
                 ESP_LOGW(TAG, "[10] 变体%d 回包 %s cmd=0x%08x a0=%u len=%u 掉线=%d",
                          v, esp_err_to_name(r), (unsigned)cmd, (unsigned)a0,
-                         (unsigned)len, (int)s_dev_gone);
+                         (unsigned)len, (int)DEV_GONE());
                 if (r != ESP_OK) break;
                 if (cmd == A_CNXN) {
                     ESP_LOGW(TAG, "[10] *** 变体%d 认证通过 ***", v);
@@ -1203,12 +1279,12 @@ static void adb_run_once(uint8_t dev_addr)
             ESP_LOGW(TAG, "[12] 发签名(头+负载两包)");
             adb_send(A_AUTH, AUTH_SIGNATURE, 0, sig, 256);
 
-            for (int k = 0; k < 3 && !s_dev_gone; k++) {
+            for (int k = 0; k < 3 && !DEV_GONE(); k++) {
                 int got = 0;
                 s_rx_len = 0;
                 esp_err_t rr = usb_bulk(s_ep_in, s_xfer_in, NULL, 256, &got);
                 ESP_LOGW(TAG, "[12] 读%d %s got=%d 掉线=%d",
-                         k + 1, esp_err_to_name(rr), got, (int)s_dev_gone);
+                         k + 1, esp_err_to_name(rr), got, (int)DEV_GONE());
                 if (rr == ESP_OK && got > 0) {
                     hex_dump_log("[12] RSP", s_xfer_in->data_buffer, got > 32 ? 32 : got);
                     break;
@@ -1250,9 +1326,9 @@ static void adb_run_once(uint8_t dev_addr)
             r = adb_read_msg(&cmd, &a0, &a1, s_payload, sizeof(s_payload), &len);
             ESP_LOGW(TAG, "[13] 步骤C 回包 %s cmd=0x%08x a0=%u len=%u 掉线=%d",
                      esp_err_to_name(r), (unsigned)cmd, (unsigned)a0,
-                     (unsigned)len, (int)s_dev_gone);
+                     (unsigned)len, (int)DEV_GONE());
 
-            if (r != ESP_OK && !s_dev_gone) {
+            if (r != ESP_OK && !DEV_GONE()) {
                 adb_send(A_CNXN, 0x01000001u, 262144u, NULL, 0);
                 r = adb_read_msg(&cmd, &a0, &a1, s_payload, sizeof(s_payload), &len);
                 ESP_LOGW(TAG, "[13] 步骤D 再发CNXN后回包 %s cmd=0x%08x len=%u",
@@ -1269,7 +1345,7 @@ static void adb_run_once(uint8_t dev_addr)
     /* 发 CNXN 后立刻读，抢在掉线前把手机的回包抓下来 */
     {
         static const char bA[] = "host::features=cmd,shell_v2";
-        s_dev_gone = false;
+        SET_DEV_GONE(0);
         esp_err_t e = adb_send(A_CNXN, 0x01000001u, 262144u, bA, (uint32_t)sizeof(bA));
         ESP_LOGW(TAG, "[6] 发 CNXN(v1.0.1, 262144) -> %s", esp_err_to_name(e));
         for (int k = 0; k < 3; k++) {
@@ -1279,8 +1355,8 @@ static void adb_run_once(uint8_t dev_addr)
             esp_err_t r = adb_read_msg(&cmd, &a0, &a1, s_payload, sizeof(s_payload), &len);
             ESP_LOGW(TAG, "[6] 第%d次读: %s cmd=0x%08x a0=0x%08x a1=0x%x len=%u gone=%d",
                      k, esp_err_to_name(r), (unsigned)cmd, (unsigned)a0, (unsigned)a1,
-                     (unsigned)len, (int)s_dev_gone);
-            if (s_dev_gone || r != ESP_OK) break;
+                     (unsigned)len, (int)DEV_GONE());
+            if (DEV_GONE() || r != ESP_OK) break;
         }
         if (s_rx_len) {
             ESP_LOGW(TAG, "[6] 残留 %u 字节, 首 16: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
@@ -1305,7 +1381,7 @@ static void adb_run_once(uint8_t dev_addr)
             uint32_t cmd = 0, a0 = 0, a1 = 0;
             size_t len = 0;
 
-            s_dev_gone = false;
+            SET_DEV_GONE(0);
             if (i == 0) {
                 name = "垃圾命令 0x12345678";
                 e = adb_send(0x12345678u, 0x01000000u, 262144u, NULL, 0);
@@ -1321,13 +1397,13 @@ static void adb_run_once(uint8_t dev_addr)
             }
             ESP_LOGW(TAG, "[5] #%d 发送 %s -> %s", i, name, esp_err_to_name(e));
             vTaskDelay(pdMS_TO_TICKS(700));
-            if (s_dev_gone) { ESP_LOGW(TAG, "[5] #%d 发完立刻掉 => 这个包被手机拒了", i); break; }
+            if (DEV_GONE()) { ESP_LOGW(TAG, "[5] #%d 发完立刻掉 => 这个包被手机拒了", i); break; }
 
             esp_err_t r = adb_read_msg(&cmd, &a0, &a1, s_payload, sizeof(s_payload), &len);
             ESP_LOGW(TAG, "[5] #%d 回包: %s cmd=0x%08x a0=0x%x len=%u, 设备%s",
                      i, esp_err_to_name(r), (unsigned)cmd, (unsigned)a0, (unsigned)len,
-                     s_dev_gone ? "已掉" : "仍在");
-            if (s_dev_gone) { ESP_LOGW(TAG, "[5] #%d 读的时候掉了", i); break; }
+                     DEV_GONE() ? "已掉" : "仍在");
+            if (DEV_GONE()) { ESP_LOGW(TAG, "[5] #%d 读的时候掉了", i); break; }
         }
         vTaskDelay(pdMS_TO_TICKS(500));
     }
@@ -1345,12 +1421,12 @@ static void adb_run_once(uint8_t dev_addr)
             ESP_LOGW(TAG, "[4] 关闭 VBUS(GPIO%d) 1.5s，观察手机是否断开", VBUS_EN_GPIO);
             gpio_set_level(VBUS_EN_GPIO, !VBUS_EN_LEVEL);
             vTaskDelay(pdMS_TO_TICKS(1500));
-            bool gone = s_dev_gone;
+            bool gone = DEV_GONE();
             ESP_LOGW(TAG, "[4] 关断期间: %s", gone ? "设备掉了 => VBUS 确实由 GPIO4 这路 MOS 供电(上限约 3V)"
                                                   : "设备没掉 => VBUS 不是走 GPIO4，是直接接 5V 的");
             gpio_set_level(VBUS_EN_GPIO, VBUS_EN_LEVEL);
             vTaskDelay(pdMS_TO_TICKS(3000));
-            ESP_LOGW(TAG, "[4] VBUS 恢复 3s 后: %s", s_dev_gone ? "设备仍未回来" : "设备已回来");
+            ESP_LOGW(TAG, "[4] VBUS 恢复 3s 后: %s", DEV_GONE() ? "设备仍未回来" : "设备已回来");
             session_cleanup(dev, info.itf);
             vTaskDelay(pdMS_TO_TICKS(2000));
             return;
@@ -1360,30 +1436,30 @@ static void adb_run_once(uint8_t dev_addr)
 
 #if DIAG_IDLE_ONLY == 3
     /* 3A 发 1 字节 / 3B 发 64 字节垃圾 / 3C 发真 CNXN —— 看是"任何 OUT"还是"我们的包"踢掉手机 */
-    s_dev_gone = false;
+    SET_DEV_GONE(0);
     {
         int sent = 0;
         uint8_t one = 0xAA;
         esp_err_t e1 = usb_bulk(s_ep_out, s_xfer_out, &one, 1, &sent);
         vTaskDelay(pdMS_TO_TICKS(2000));
         ESP_LOGW(TAG, "[3A] 发 1 字节: %s sent=%d, 之后设备%s",
-                 esp_err_to_name(e1), sent, s_dev_gone ? "已掉" : "仍在");
+                 esp_err_to_name(e1), sent, DEV_GONE() ? "已掉" : "仍在");
     }
-    if (!s_dev_gone) {
+    if (!DEV_GONE()) {
         int sent = 0;
         uint8_t junk[64];
         memset(junk, 0xFF, sizeof(junk));
         esp_err_t e2 = usb_bulk(s_ep_out, s_xfer_out, junk, 64, &sent);
         vTaskDelay(pdMS_TO_TICKS(2000));
         ESP_LOGW(TAG, "[3B] 发 64 字节垃圾: %s sent=%d, 之后设备%s",
-                 esp_err_to_name(e2), sent, s_dev_gone ? "已掉" : "仍在");
+                 esp_err_to_name(e2), sent, DEV_GONE() ? "已掉" : "仍在");
     }
-    if (!s_dev_gone) {
+    if (!DEV_GONE()) {
         static const char b3[] = "host::features=cmd,shell_v2";
         esp_err_t e3 = adb_send(A_CNXN, ADB_VERSION, ADB_MAXDATA, b3, (uint32_t)sizeof(b3));
         vTaskDelay(pdMS_TO_TICKS(2000));
         ESP_LOGW(TAG, "[3C] 发 CNXN: %s, 之后设备%s",
-                 esp_err_to_name(e3), s_dev_gone ? "已掉" : "仍在");
+                 esp_err_to_name(e3), DEV_GONE() ? "已掉" : "仍在");
     }
     session_cleanup(dev, info.itf);
     vTaskDelay(pdMS_TO_TICKS(2500));
@@ -1397,7 +1473,7 @@ static void adb_run_once(uint8_t dev_addr)
         size_t len = 0;
         esp_err_t r = adb_read_msg(&cmd, &a0, &a1, s_payload, sizeof(s_payload), &len);
         ESP_LOGW(TAG, "[诊断2] 只发 IN 不写: %s len=%u, 设备%s",
-                 esp_err_to_name(r), (unsigned)len, s_dev_gone ? "已掉" : "仍在");
+                 esp_err_to_name(r), (unsigned)len, DEV_GONE() ? "已掉" : "仍在");
     }
     session_cleanup(dev, info.itf);
     vTaskDelay(pdMS_TO_TICKS(2000));
@@ -1406,21 +1482,21 @@ static void adb_run_once(uint8_t dev_addr)
 
 #if DIAG_IDLE_ONLY == 1
     /* 分三段定位：claim 后不发包 / 只发 CNXN / 读一包 */
-    s_dev_gone = false;
+    SET_DEV_GONE(0);
     vTaskDelay(pdMS_TO_TICKS(4000));
-    ESP_LOGW(TAG, "[诊断A] claim 后静置 4s: %s", s_dev_gone ? "设备掉了 -> claim 就是凶手" : "设备仍在");
-    if (!s_dev_gone) {
+    ESP_LOGW(TAG, "[诊断A] claim 后静置 4s: %s", DEV_GONE() ? "设备掉了 -> claim 就是凶手" : "设备仍在");
+    if (!DEV_GONE()) {
         static const char banner2[] = "host::features=cmd,shell_v2";
         adb_send(A_CNXN, ADB_VERSION, ADB_MAXDATA, banner2, (uint32_t)sizeof(banner2));
         vTaskDelay(pdMS_TO_TICKS(3000));
-        ESP_LOGW(TAG, "[诊断B] 只发 CNXN 不读: %s", s_dev_gone ? "发了包就掉 -> 手机不接受我们的包" : "设备仍在");
+        ESP_LOGW(TAG, "[诊断B] 只发 CNXN 不读: %s", DEV_GONE() ? "发了包就掉 -> 手机不接受我们的包" : "设备仍在");
     }
-    if (!s_dev_gone) {
+    if (!DEV_GONE()) {
         uint32_t cmd = 0, a0 = 0, a1 = 0;
         size_t len = 0;
         esp_err_t r = adb_read_msg(&cmd, &a0, &a1, s_payload, sizeof(s_payload), &len);
         ESP_LOGW(TAG, "[诊断C] 读一包: %s cmd=0x%08x len=%u", esp_err_to_name(r), (unsigned)cmd, (unsigned)len);
-        ESP_LOGW(TAG, "[诊断C] 读完后设备: %s", s_dev_gone ? "掉了" : "仍在");
+        ESP_LOGW(TAG, "[诊断C] 读完后设备: %s", DEV_GONE() ? "掉了" : "仍在");
     }
     session_cleanup(dev, info.itf);
     vTaskDelay(pdMS_TO_TICKS(2000));
@@ -1428,12 +1504,20 @@ static void adb_run_once(uint8_t dev_addr)
 #endif
 
     int hs = -9;
-    for (int attempt = 0; attempt < 1 && !s_dev_gone; attempt++) {
+    static const int backoff_ms[] = { 1000, 2000, 4000 };      /* R5：退避重试，不再是固定 5s 死循环 */
+    const int max_attempts = (int)(sizeof(backoff_ms) / sizeof(backoff_ms[0]));
+
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
+        if (DEV_GONE()) { hs = -8; break; }
         hs = adb_handshake();
-        if (hs == 0 || s_dev_gone) break;
-        ESP_LOGW(TAG, "握手未成功 (rc=%d)，2 秒后重试", hs);
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        if (hs == 0) break;
+        if (DEV_GONE()) { hs = -8; break; }   /* 设备掉了，不是握手逻辑的问题，交给下次枚举 */
+        if (attempt + 1 < max_attempts) {
+            ESP_LOGW(TAG, "握手未成功 (rc=%d)，%d ms 后进行第 %d 次尝试", hs, backoff_ms[attempt], attempt + 2);
+            vTaskDelay(pdMS_TO_TICKS(backoff_ms[attempt]));
+        }
     }
+    if (hs == -8) ESP_LOGW(TAG, "握手中途设备掉线，本次会话放弃（等下次插拔）");
     if (hs == 0) {
         char ipbuf[320];
         if (adb_shell("ip -f inet addr show wlan0", ipbuf, sizeof(ipbuf)) == 0 && ipbuf[0]) {
@@ -1459,13 +1543,15 @@ static void adb_run_once(uint8_t dev_addr)
             ESP_LOGI(TAG, "电脑上执行: adb connect <手机IP>:%u", (unsigned)ADB_TCP_PORT);
             ESP_LOGI(TAG, "手机IP: 设置 -> WLAN -> 当前网络 里查看");
             ESP_LOGI(TAG, "=====================================");
-            s_done = true;
-            ESP_LOGI(TAG, "任务完成，固件此后不再碰手机，也不会再弹授权框");
+            SET_DONE(1);
+            s_done_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+            ESP_LOGI(TAG, "任务完成，%d 秒内不再碰手机；超过这个时间手机若重启过，会自动重跑",
+                     (int)(DONE_REARM_MS / 1000));
         } else {
             ESP_LOGE(TAG, "tcpip 服务失败 (rc=%d)", tp);
         }
     } else {
-        ESP_LOGE(TAG, "握手失败 (rc=%d)", hs);
+        ESP_LOGE(TAG, "握手失败 (rc=%d)，本次会话终止，等下次插拔再试", hs);
     }
 
     ESP_LOGI(TAG, "本次会话从认领接口到结束存活了 %u ms",
@@ -1495,17 +1581,27 @@ static void client_event_cb(const usb_host_client_event_msg_t *msg, void *arg)
 {
     (void)arg;
     if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
-        if (s_done) {
-            ESP_LOGI(TAG, "已完成 tcpip，忽略手机重连(addr=%u)，不再触发授权弹窗",
-                     (unsigned)msg->new_dev.address);
-            return;
+        if (DONE()) {
+            /* R1：不再是永久闩锁。adbd 重启带来的重连在几秒内发生，继续保持沉默；
+               超过 DONE_REARM_MS 才说明手机很可能重启过、tcpip 已经失效，允许重跑。 */
+            int64_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+            int64_t since = now_ms - s_done_ms;
+            if (since < DONE_REARM_MS) {
+                ESP_LOGI(TAG, "已完成 tcpip（%lld 秒前），忽略手机重连(addr=%u)，不触发授权弹窗",
+                         (long long)(since / 1000), (unsigned)msg->new_dev.address);
+                return;
+            }
+            SET_DONE(0);
+            s_pubkey_sent_ms = 0;              /* 允许重新递公钥 */
+            ESP_LOGW(TAG, "距上次成功已 %lld 秒，手机可能重启过（tcpip 会失效），重新执行一次",
+                     (long long)(since / 1000));
         }
         s_new_dev_addr = msg->new_dev.address;
-        s_dev_gone = false;
+        SET_DEV_GONE(0);
         ESP_LOGI(TAG, "检测到 USB 设备, addr=%u", (unsigned)s_new_dev_addr);
         xSemaphoreGive(s_new_dev_sem);
     } else if (msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE) {
-        s_dev_gone = true;
+        SET_DEV_GONE(1);
         static int n_gone = 0;
         n_gone++;
         ESP_LOGW(TAG, "设备已拔出（第 %d 次）", n_gone);
